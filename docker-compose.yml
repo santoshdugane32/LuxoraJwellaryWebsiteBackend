@@ -1,0 +1,134 @@
+# Prepared hardened Compose configuration (DO NOT apply on EC2 until live
+# volume name, network alias, reverse proxy, and env file keys are verified).
+#
+# Pre-apply checks required on EC2:
+#   1. Confirm exact Docker volume name backing luxora-postgres (`docker volume ls`).
+#      If data is in a standalone volume named `my-volumes`, add `external: true`
+#      and `name: my-volumes` under `volumes.my-volumes` before running Compose!
+#   2. Confirm whether host/container reverse proxy reaches backend via
+#      `127.0.0.1:8080` or `jewellery-shared-network`. Only bind `127.0.0.1:8080:8080`
+#      after confirming no external client calls `:8080` directly.
+#   3. Confirm `/home/ubuntu/luxora-backend-env.txt` contains all required keys
+#      (chmod 600): DB_PASSWORD, JWT_SECRET, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
+#      (and optionally DB_URL, DB_USERNAME, GOLDAPI_KEY, GOLDAPI_URL, JWT_EXPIRATION).
+#      Run Compose with `--env-file /home/ubuntu/luxora-backend-env.txt` so
+#      `${DB_PASSWORD}` (and optional `${DB_USERNAME}`) interpolate for `postgres`.
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    mem_limit: 128m
+    cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - cache-network
+    restart: unless-stopped
+
+  postgres:
+    # Keep Debian glibc tag `postgres:16` (do NOT switch to alpine/musl on live PGDATA — collation mismatch risks index corruption).
+    image: postgres:16
+    container_name: luxora-postgres
+    environment:
+      POSTGRES_DB: luxora
+      POSTGRES_USER: ${DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in your .env file}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=25
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - max_parallel_workers_per_gather=0
+    volumes:
+      - my-volumes:/var/lib/postgresql/data
+    shm_size: 128mb
+    mem_limit: 256m
+    cpus: "0.75"
+    stop_grace_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - shared-network
+    restart: unless-stopped
+
+  app:
+    image: ${DOCKERHUB_USERNAME:-santosh6363}/jwellary_backend-app:${IMAGE_TAG:-latest}
+    container_name: luxora-backend
+    ports:
+      # Verify reverse proxy before changing from "8080:8080" on live EC2.
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - path: .env
+        required: false
+      # Single source of truth for secrets — do NOT shadow secret keys under `environment:`.
+      - /home/ubuntu/luxora-backend-env.txt
+    environment:
+      # Topology-specific override (non-secret): verify whether EC2 uses `luxora-postgres` or `postgres`.
+      DB_URL: jdbc:postgresql://luxora-postgres:5432/luxora
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_CACHE_ENABLED: "true"
+      JAVA_TOOL_OPTIONS: "-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError"
+      SERVER_TOMCAT_THREADS_MAX: "20"
+      SERVER_TOMCAT_THREADS_MIN_SPARE: "4"
+      SERVER_TOMCAT_ACCEPT_COUNT: "30"
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "5"
+      SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: "2"
+      SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT: "10000"
+    mem_limit: 448m
+    cpus: "1.0"
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/products/count >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - shared-network
+      - cache-network
+    restart: unless-stopped
+
+volumes:
+  my-volumes:
+
+networks:
+  cache-network:
+  shared-network:
+    external: true
+    name: jewellery-shared-network

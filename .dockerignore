@@ -1,0 +1,14 @@
+.git
+.gitignore
+.github
+**/.env
+**/.env.*
+*.pem
+*.key
+*env*.txt
+.idea
+.vscode
+target
+*.zip
+*.log
+*.md

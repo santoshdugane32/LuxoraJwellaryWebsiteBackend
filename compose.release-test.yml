@@ -1,0 +1,4 @@
+# Combine with compose.staging.yml and compose.scale-test.yml after building the release image.
+services:
+  app:
+    image: jwellary-release-check:local

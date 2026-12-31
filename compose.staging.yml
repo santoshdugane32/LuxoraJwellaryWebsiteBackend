@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: luxora
+      POSTGRES_USER: staging
+      POSTGRES_PASSWORD: local-staging-only
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "staging", "-d", "luxora"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:18080:8080"
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/luxora
+      DB_USERNAME: staging
+      DB_PASSWORD: local-staging-only
+      JWT_SECRET: local-staging-only-0123456789012345678901234567890123456789
+      REDIS_HOST: redis
+      GOLDRATE_REFRESH_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

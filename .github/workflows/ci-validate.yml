@@ -1,0 +1,662 @@
+name: LUXORA Backend CI Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - "fix/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run Unit Regression Tests
+        run: mvn -B -Dtest=!DemoApplicationTests test
+
+      - name: Validate Workflow YAML Syntax
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          for rel_path in (
+              ".github/workflows/deploy.yml",
+              ".github/workflows/ci-validate.yml",
+              "docker-compose.yml",
+          ):
+              path = pathlib.Path(rel_path)
+              raw = path.read_bytes()
+              if b"\r" in raw:
+                  raise SystemExit(f"CRLF line ending detected in {rel_path}")
+              data = yaml.safe_load(raw.decode("utf-8"))
+              if not isinstance(data, dict):
+                  raise SystemExit(f"Expected mapping root in {rel_path}")
+              print(f"YAML OK (LF): {rel_path}")
+          PY
+
+      - name: Validate deploy.yml Shell Syntax and Preflight Regression Suite
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import yaml
+
+          wf = yaml.safe_load(
+              pathlib.Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+          )
+          script_steps = []
+          for step in wf["jobs"]["build-deploy"]["steps"]:
+              with_block = step.get("with") or {}
+              if isinstance(with_block, dict) and "script" in with_block:
+                  script_steps.append(step)
+
+          if len(script_steps) != 1 or not script_steps[0]["with"]["script"]:
+              raise SystemExit(
+                  f"Expected exactly 1 deploy script step in deploy.yml, found {len(script_steps)}"
+              )
+          deploy_script = script_steps[0]["with"]["script"]
+
+          start_marker = "# Pre-flight: verify host env file is readable"
+          end_marker = "# Pull new immutable image before touching running container"
+          if deploy_script.count(start_marker) != 1 or deploy_script.count(end_marker) != 1:
+              raise SystemExit(
+                  "Expected unique preflight start/end markers in deploy.yml "
+                  f"(start={deploy_script.count(start_marker)}, end={deploy_script.count(end_marker)})"
+              )
+          start_idx = deploy_script.find(start_marker)
+          end_idx = deploy_script.find(end_marker)
+          if end_idx <= start_idx:
+              raise SystemExit("Preflight end marker precedes start marker in deploy.yml")
+
+          preflight_body = deploy_script[start_idx:end_idx]
+          for required_token in ("validate_env_key", "JWT_LEN_OK", "LC_ALL=C", "RZP_MODE", "EXPECTED_RAZORPAY_MODE"):
+              if required_token not in preflight_body:
+                  raise SystemExit(
+                      f"Extracted preflight block missing expected token: {required_token}"
+                  )
+
+          preflight_script = 'set -eu\nENV_FILE="$1"\n' + preflight_body
+
+          secret_sentinels = (
+              "dummy_db_password",
+              "dummy_jwt_secret_value",
+              "dummy_jwt_secret_value_32bytes!!",
+              "dummy_jwt_secret_31bytes_only!!",
+              "dummy_jwt_secret_value_33bytes!!!",
+              ("é" * 16),
+              ("é" * 15 + "a"),
+              "rzp_test_DUMMYKEY123",
+              "rzp_live_DUMMYKEY123",
+              "dummy_rzp_secret",
+              "dummy_user",
+              "dummy_gold_key",
+              "second_dummy_gold_key",
+              "second_dummy_password",
+              "abc=def==",
+              "dummy_jwt_secret_with_eq=def==!!",
+              "sslmode=disable",
+              "quoted_value",
+              "unbalanced",
+              "bad_prefix_123",
+              "commented_dummy_pw",
+          )
+
+          def make_env(**overrides):
+              base = {
+                  "DB_PASSWORD": "dummy_db_password",
+                  "JWT_SECRET": "dummy_jwt_secret_value_32bytes!!",
+                  "RAZORPAY_KEY_ID": "rzp_test_DUMMYKEY123",
+                  "RAZORPAY_KEY_SECRET": "dummy_rzp_secret",
+                  "DB_URL": "jdbc:postgresql://luxora-postgres:5432/luxora",
+                  "DB_USERNAME": "dummy_user",
+                  "GOLDAPI_KEY": "dummy_gold_key",
+              }
+              for k, v in overrides.items():
+                  if v is None:
+                      base.pop(k, None)
+                  else:
+                      base[k] = v
+              return "".join(f"{k}={v}\n" for k, v in base.items()).encode("utf-8")
+
+          # Tuple format: (name, payload_bytes_or_None_for_missing_file, expected_mode_or_None, should_pass, expected_substrings)
+          cases = [
+              ("valid_plain", make_env(), None, True, ("Detected Razorpay key mode: test",)),
+              (
+                  "comments_and_blank_lines",
+                  b"# Header comment\n# DB_PASSWORD=commented_dummy_pw\n# export DB_PASSWORD=commented_dummy_pw\n\n" + make_env() + b"\n",
+                  None,
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "empty_expected_mode",
+                  make_env(),
+                  "",
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "equals_in_value",
+                  make_env(
+                      JWT_SECRET="dummy_jwt_secret_with_eq=def==!!",
+                      DB_URL="jdbc:postgresql://luxora-postgres:5432/luxora?sslmode=disable",
+                  ),
+                  None,
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "missing_env_file",
+                  None,
+                  None,
+                  False,
+                  ("Env file missing or unreadable:",),
+              ),
+              (
+                  "missing_required",
+                  make_env(DB_PASSWORD=None),
+                  None,
+                  False,
+                  ("Missing required key: DB_PASSWORD",),
+              ),
+              (
+                  "missing_optional",
+                  make_env(DB_URL=None, DB_USERNAME=None, GOLDAPI_KEY=None, JWT_EXPIRATION=None, GOLDAPI_URL=None),
+                  None,
+                  True,
+                  (
+                      "Optional key absent (using application default): DB_URL",
+                      "Optional key absent (using application default): DB_USERNAME",
+                      "Optional key absent (using application default): GOLDAPI_KEY",
+                      "Optional key absent (using application default): JWT_EXPIRATION",
+                      "Optional key absent (using application default): GOLDAPI_URL",
+                  ),
+              ),
+              (
+                  "empty_value",
+                  make_env(DB_PASSWORD=""),
+                  None,
+                  False,
+                  ("Empty or whitespace-only value for key: DB_PASSWORD",),
+              ),
+              (
+                  "whitespace_only",
+                  make_env(DB_PASSWORD="   \t  "),
+                  None,
+                  False,
+                  ("Empty or whitespace-only value for key: DB_PASSWORD",),
+              ),
+              (
+                  "leading_space",
+                  make_env(DB_PASSWORD=" leading"),
+                  None,
+                  False,
+                  ("Leading or trailing whitespace detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "trailing_space",
+                  make_env(DB_PASSWORD="trailing "),
+                  None,
+                  False,
+                  ("Leading or trailing whitespace detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "double_quoted",
+                  make_env(JWT_SECRET='"quoted_value"'),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: JWT_SECRET",),
+              ),
+              (
+                  "single_quoted",
+                  make_env(JWT_SECRET="'quoted_value'"),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: JWT_SECRET",),
+              ),
+              (
+                  "unbalanced_leading_quote",
+                  make_env(JWT_SECRET='"unbalanced'),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: JWT_SECRET",),
+              ),
+              (
+                  "unbalanced_trailing_quote",
+                  make_env(JWT_SECRET="unbalanced'"),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: JWT_SECRET",),
+              ),
+              (
+                  "duplicate_key",
+                  make_env() + b"DB_PASSWORD=second_dummy_password\n",
+                  None,
+                  False,
+                  ("Duplicate key entry detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "duplicate_with_crlf",
+                  make_env() + b"DB_PASSWORD=second_dummy_password\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: DB_PASSWORD (convert env file to LF)",),
+              ),
+              (
+                  "duplicate_with_export",
+                  b"export DB_PASSWORD=dummy_db_password\n" + make_env(),
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "export_prefix",
+                  make_env(DB_PASSWORD=None) + b"export DB_PASSWORD=dummy_db_password\n",
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "export_and_whitespace_after_key",
+                  make_env(DB_PASSWORD=None) + b"export  DB_PASSWORD =dummy_db_password\n",
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "export_and_whitespace_after_key_paired",
+                  b"export  DB_PASSWORD =second_dummy_password\n" + make_env(),
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "leading_whitespace_export",
+                  make_env(DB_PASSWORD=None) + b"  export DB_PASSWORD=dummy_db_password\n",
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "leading_whitespace_export_paired",
+                  b"  export DB_PASSWORD=second_dummy_password\n" + make_env(),
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "leading_tab_export_tab_before_equals",
+                  make_env(DB_PASSWORD=None) + b"\t export\tDB_PASSWORD\t=dummy_db_password\n",
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "whitespace_before_equals",
+                  make_env(DB_PASSWORD=None) + b"DB_PASSWORD =dummy_db_password\n",
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "whitespace_before_equals_paired",
+                  make_env() + b"DB_PASSWORD =second_dummy_password\n",
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "leading_whitespace_before_key",
+                  make_env(DB_PASSWORD=None) + b" DB_PASSWORD=dummy_db_password\n",
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "whitespace_before_key_paired",
+                  b"  DB_PASSWORD=second_dummy_password\n" + make_env(),
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "tab_whitespace_around_key",
+                  make_env(DB_PASSWORD=None) + b"\tDB_PASSWORD\t=dummy_db_password\n",
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: DB_PASSWORD",),
+              ),
+              (
+                  "crlf_db_password",
+                  make_env(DB_PASSWORD=None) + b"DB_PASSWORD=dummy_db_password\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: DB_PASSWORD (convert env file to LF)",),
+              ),
+              (
+                  "crlf_with_whitespace_before_equals",
+                  make_env(DB_PASSWORD=None) + b"DB_PASSWORD =dummy_db_password\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: DB_PASSWORD (convert env file to LF)",),
+              ),
+              (
+                  "crlf_with_export_and_whitespace",
+                  make_env(DB_PASSWORD=None) + b"  export DB_PASSWORD =dummy_db_password\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: DB_PASSWORD (convert env file to LF)",),
+              ),
+              (
+                  "optional_export_and_whitespace_alone",
+                  make_env(GOLDAPI_KEY=None) + b"  export\tGOLDAPI_KEY\t=dummy_gold_key\n",
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_export_and_whitespace_paired",
+                  b"  export\tGOLDAPI_KEY\t=second_dummy_gold_key\n" + make_env(),
+                  None,
+                  False,
+                  ("Unsupported export prefix detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_whitespace_around_key_alone",
+                  make_env(GOLDAPI_KEY=None) + b"  GOLDAPI_KEY =dummy_gold_key\n",
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_whitespace_around_key_paired",
+                  b"  GOLDAPI_KEY =second_dummy_gold_key\n" + make_env(),
+                  None,
+                  False,
+                  ("Whitespace before '=' detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_crlf_with_export_and_whitespace",
+                  make_env(GOLDAPI_KEY=None) + b"  export\tGOLDAPI_KEY\t=dummy_gold_key\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: GOLDAPI_KEY (convert env file to LF)",),
+              ),
+              (
+                  "optional_crlf",
+                  make_env(GOLDAPI_KEY=None) + b"GOLDAPI_KEY=dummy_gold_key\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: GOLDAPI_KEY (convert env file to LF)",),
+              ),
+              (
+                  "optional_empty_value",
+                  make_env(GOLDAPI_KEY=""),
+                  None,
+                  False,
+                  ("Empty or whitespace-only value for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_whitespace_only",
+                  make_env(GOLDAPI_KEY="   \t  "),
+                  None,
+                  False,
+                  ("Empty or whitespace-only value for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_leading_space",
+                  make_env(GOLDAPI_KEY=" leading"),
+                  None,
+                  False,
+                  ("Leading or trailing whitespace detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_trailing_space",
+                  make_env(GOLDAPI_KEY="trailing "),
+                  None,
+                  False,
+                  ("Leading or trailing whitespace detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_double_quoted",
+                  make_env(GOLDAPI_KEY='"quoted_value"'),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_single_quoted",
+                  make_env(GOLDAPI_KEY="'quoted_value'"),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_unbalanced_leading_quote",
+                  make_env(GOLDAPI_KEY='"unbalanced'),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_unbalanced_trailing_quote",
+                  make_env(GOLDAPI_KEY="unbalanced'"),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_duplicate_key",
+                  make_env() + b"GOLDAPI_KEY=second_dummy_gold_key\n",
+                  None,
+                  False,
+                  ("Duplicate key entry detected for key: GOLDAPI_KEY",),
+              ),
+              (
+                  "optional_jwt_expiration_crlf",
+                  make_env(JWT_EXPIRATION=None) + b"JWT_EXPIRATION=86400000\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: JWT_EXPIRATION (convert env file to LF)",),
+              ),
+              (
+                  "optional_goldapi_url_double_quoted",
+                  make_env(GOLDAPI_URL='"quoted_value"'),
+                  None,
+                  False,
+                  ("Outer quotes detected for key: GOLDAPI_URL",),
+              ),
+              (
+                  "razorpay_compound_export_paired",
+                  b"  export\tRAZORPAY_KEY_ID\t=rzp_test_DUMMYKEY123\n" + make_env(RAZORPAY_KEY_ID="rzp_live_DUMMYKEY123"),
+                  "live",
+                  False,
+                  ("Unsupported export prefix detected for key: RAZORPAY_KEY_ID",),
+              ),
+              (
+                  "razorpay_whitespace_paired",
+                  b"  RAZORPAY_KEY_ID =rzp_test_DUMMYKEY123\n" + make_env(RAZORPAY_KEY_ID="rzp_live_DUMMYKEY123"),
+                  "live",
+                  False,
+                  ("Whitespace before '=' detected for key: RAZORPAY_KEY_ID",),
+              ),
+              (
+                  "crlf_razorpay_key_id",
+                  make_env(RAZORPAY_KEY_ID=None) + b"RAZORPAY_KEY_ID=rzp_test_DUMMYKEY123\r\n",
+                  None,
+                  False,
+                  ("CRLF line ending detected for key: RAZORPAY_KEY_ID (convert env file to LF)",),
+              ),
+              (
+                  "invalid_razorpay_prefix",
+                  make_env(RAZORPAY_KEY_ID="bad_prefix_123"),
+                  None,
+                  False,
+                  ("Invalid RAZORPAY_KEY_ID prefix",),
+              ),
+              (
+                  "razorpay_prefix_only",
+                  make_env(RAZORPAY_KEY_ID="rzp_test_"),
+                  None,
+                  False,
+                  ("Invalid RAZORPAY_KEY_ID prefix",),
+              ),
+              (
+                  "mode_match_test",
+                  make_env(RAZORPAY_KEY_ID="rzp_test_DUMMYKEY123"),
+                  "test",
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "mode_match_live",
+                  make_env(RAZORPAY_KEY_ID="rzp_live_DUMMYKEY123"),
+                  "live",
+                  True,
+                  ("Detected Razorpay key mode: live",),
+              ),
+              (
+                  "mode_mismatch_test_vs_live",
+                  make_env(RAZORPAY_KEY_ID="rzp_test_DUMMYKEY123"),
+                  "live",
+                  False,
+                  ("Razorpay key mode mismatch: detected test, expected live",),
+              ),
+              (
+                  "mode_mismatch_live_vs_test",
+                  make_env(RAZORPAY_KEY_ID="rzp_live_DUMMYKEY123"),
+                  "test",
+                  False,
+                  ("Razorpay key mode mismatch: detected live, expected test",),
+              ),
+              (
+                  "jwt_secret_22_bytes_rejected",
+                  make_env(JWT_SECRET="dummy_jwt_secret_value"),
+                  None,
+                  False,
+                  ("Invalid JWT_SECRET length (must be at least 32 UTF-8 bytes for HS256)",),
+              ),
+              (
+                  "jwt_secret_31_bytes_rejected",
+                  make_env(JWT_SECRET="dummy_jwt_secret_31bytes_only!!"),
+                  None,
+                  False,
+                  ("Invalid JWT_SECRET length (must be at least 32 UTF-8 bytes for HS256)",),
+              ),
+              (
+                  "jwt_secret_32_bytes_accepted",
+                  make_env(JWT_SECRET="dummy_jwt_secret_value_32bytes!!"),
+                  None,
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "jwt_secret_33_bytes_accepted",
+                  make_env(JWT_SECRET="dummy_jwt_secret_value_33bytes!!!"),
+                  None,
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "jwt_secret_utf8_32_bytes_16_chars_accepted",
+                  make_env(JWT_SECRET="é" * 16),
+                  None,
+                  True,
+                  ("Detected Razorpay key mode: test",),
+              ),
+              (
+                  "jwt_secret_utf8_31_bytes_16_chars_rejected",
+                  make_env(JWT_SECRET=("é" * 15) + "a"),
+                  None,
+                  False,
+                  ("Invalid JWT_SECRET length (must be at least 32 UTF-8 bytes for HS256)",),
+              ),
+              (
+                  "jwt_secret_missing",
+                  make_env(JWT_SECRET=None),
+                  None,
+                  False,
+                  ("Missing required key: JWT_SECRET",),
+              ),
+              (
+                  "jwt_secret_empty",
+                  make_env(JWT_SECRET=""),
+                  None,
+                  False,
+                  ("Empty or whitespace-only value for key: JWT_SECRET",),
+              ),
+              (
+                  "invalid_expected_mode",
+                  make_env(RAZORPAY_KEY_ID="rzp_test_DUMMYKEY123"),
+                  "staging",
+                  False,
+                  ("Invalid EXPECTED_RAZORPAY_MODE",),
+              ),
+          ]
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = pathlib.Path(tmp)
+              full_sh = tmp_path / "deploy-script.sh"
+              preflight_sh = tmp_path / "preflight.sh"
+              full_sh.write_text(deploy_script, encoding="utf-8", newline="\n")
+              preflight_sh.write_text(preflight_script, encoding="utf-8", newline="\n")
+
+              subprocess.run(["sh", "-n", str(full_sh)], check=True)
+              subprocess.run(["sh", "-n", str(preflight_sh)], check=True)
+              print("sh -n OK: deploy.yml script and preflight block")
+
+              failures = []
+              for name, payload, expected_mode, should_pass, expected_msgs in cases:
+                  env_path = tmp_path / f"{name}.env"
+                  if payload is not None:
+                      env_path.write_bytes(payload)
+                  proc_env = os.environ.copy()
+                  if expected_mode is not None:
+                      proc_env["EXPECTED_RAZORPAY_MODE"] = expected_mode
+                  else:
+                      proc_env.pop("EXPECTED_RAZORPAY_MODE", None)
+                  res = subprocess.run(
+                      ["sh", str(preflight_sh), str(env_path)],
+                      env=proc_env,
+                      capture_output=True,
+                      text=True,
+                  )
+                  combined = (res.stdout + res.stderr).strip()
+                  passed = (res.returncode == 0) if should_pass else (res.returncode != 0)
+                  missing_msgs = [m for m in expected_msgs if m not in combined]
+                  leaked = [s for s in secret_sentinels if s in combined]
+                  if not passed or missing_msgs or leaked:
+                      failures.append(
+                          f"FAIL {name}: rc={res.returncode}, expected_pass={should_pass}, "
+                          f"missing_msgs={missing_msgs!r}, leaked={leaked!r}, output={combined!r}"
+                      )
+                  else:
+                      print(f"PASS {name}")
+
+              if failures:
+                  raise SystemExit("\n".join(failures))
+              print(f"All {len(cases)} preflight regression cases passed (zero dummy value leaks).")
+          PY
+
+      - name: Build Docker Image (No Push)
+        run: docker build -t luxora-backend:ci .

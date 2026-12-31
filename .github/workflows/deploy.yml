@@ -1,0 +1,345 @@
+name: LUXORA Backend CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: luxora-backend-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: jwellary_backend-app
+
+jobs:
+  build-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run Unit Regression Tests
+        run: mvn -B package
+
+      - name: Summarize failed build tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import xml.etree.ElementTree as ET
+          for report in pathlib.Path("target/surefire-reports").glob("TEST-*.xml"):
+              root = ET.parse(report).getroot()
+              for case in root.iter("testcase"):
+                  for tag in ("failure", "error"):
+                      failure = case.find(tag)
+                      if failure is not None:
+                          causes = re.findall(r"Caused by: ([A-Za-z0-9_.$]+)", failure.text or "")
+                          chain = " -> ".join(causes[-6:]) or failure.get("type", tag)
+                          frames = re.findall(r"\n\s*at (com\.example\.demo\.[\w.$<>]+)\(", failure.text or "")
+                          location = ", ".join(dict.fromkeys(frames[-6:]))
+                          messages = re.findall(r"Caused by: [^\n]+", failure.text or "")
+                          detail = re.sub(r"[A-Za-z0-9+/=_-]{16,}", "[redacted]", messages[-1])[:240] if messages else ""
+                          print(f"::error::{case.get('classname')}.{case.get('name')}: {chain} {location} {detail}")
+          PY
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & Push Immutable Docker Image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_SHA: ${{ github.sha }}
+        run: |
+          SHA_TAG="$DOCKERHUB_USERNAME/$IMAGE_NAME:$IMAGE_SHA"
+          LATEST_TAG="$DOCKERHUB_USERNAME/$IMAGE_NAME:latest"
+          docker build --build-context artifact=./target -f Dockerfile.release -t "$SHA_TAG" -t "$LATEST_TAG" .
+          docker push "$SHA_TAG"
+          docker push "$LATEST_TAG"
+
+      - name: Deploy to Existing EC2 (with Rollback Tag)
+        uses: appleboy/ssh-action@v1
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_SHA: ${{ github.sha }}
+          EXPECTED_RAZORPAY_MODE: ${{ vars.EXPECTED_RAZORPAY_MODE }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: DOCKERHUB_USERNAME,IMAGE_NAME,IMAGE_SHA,EXPECTED_RAZORPAY_MODE
+          script: |
+            set -eu
+
+            ENV_FILE="/home/ubuntu/luxora-backend-env.txt"
+            IMAGE="$DOCKERHUB_USERNAME/$IMAGE_NAME:$IMAGE_SHA"
+
+            # Pre-flight: verify host env file is readable and entries are Docker --env-file safe (never print values)
+            test -f "$ENV_FILE" && test -r "$ENV_FILE" || { echo "Env file missing or unreadable: $ENV_FILE"; exit 1; }
+
+            validate_env_key() {
+              key="$1"
+              mode="$2"
+              rc=0
+              awk_out=$(awk -v k="$key" -v m="$mode" '
+                {
+                  raw = $0
+                  line_has_cr = (sub(/\r+$/, "", raw) > 0)
+                  eq = index(raw, "=")
+                  if (eq > 0) {
+                    lhs = substr(raw, 1, eq - 1)
+                    lhs_trimmed = lhs
+                    sub(/^[ \t]+/, "", lhs_trimmed)
+                    sub(/[ \t]+$/, "", lhs_trimmed)
+                    if (lhs == k) {
+                      count++
+                      if (line_has_cr) has_cr = 1
+                      val = substr(raw, eq + 1)
+                    } else if (lhs_trimmed == k) {
+                      ws_key_count++
+                      if (line_has_cr) has_cr = 1
+                    } else if (lhs_trimmed ~ /^export[ \t]+/) {
+                      exp_key = lhs_trimmed
+                      sub(/^export[ \t]+/, "", exp_key)
+                      if (exp_key == k) {
+                        export_count++
+                        if (line_has_cr) has_cr = 1
+                      }
+                    }
+                  }
+                }
+                END {
+                  if (has_cr) exit 17
+                  if (export_count > 0) exit 16
+                  if (ws_key_count > 0) exit 18
+                  if (count == 0) {
+                    if (m == "required") exit 11
+                    print "ABSENT"
+                    exit 0
+                  }
+                  if (count > 1) exit 15
+                  if (length(val) == 0) exit 12
+                  trimmed = val
+                  sub(/^[ \t]+/, "", trimmed)
+                  sub(/[ \t]+$/, "", trimmed)
+                  if (trimmed == "") exit 12
+                  if (val != trimmed) exit 13
+                  first = substr(val, 1, 1)
+                  last = substr(val, length(val), 1)
+                  if (first == "\"" || first == "\047" || last == "\"" || last == "\047") exit 14
+                }
+              ' "$ENV_FILE") || rc=$?
+
+              case "$rc" in
+                0)
+                  if [ "$awk_out" = "ABSENT" ]; then
+                    echo "Optional key absent (using application default): $key"
+                  fi
+                  ;;
+                11) echo "Missing required key: $key"; exit 1 ;;
+                12) echo "Empty or whitespace-only value for key: $key"; exit 1 ;;
+                13) echo "Leading or trailing whitespace detected for key: $key"; exit 1 ;;
+                14) echo "Outer quotes detected for key: $key (Docker --env-file keeps quotes literally)"; exit 1 ;;
+                15) echo "Duplicate key entry detected for key: $key"; exit 1 ;;
+                16) echo "Unsupported export prefix detected for key: $key (Docker --env-file does not strip export)"; exit 1 ;;
+                17) echo "CRLF line ending detected for key: $key (convert env file to LF)"; exit 1 ;;
+                18) echo "Whitespace before '=' detected for key: $key"; exit 1 ;;
+                *) echo "Validation failed for key: $key (code $rc)"; exit 1 ;;
+              esac
+            }
+
+            for key in DB_PASSWORD JWT_SECRET RAZORPAY_KEY_ID RAZORPAY_KEY_SECRET; do
+              validate_env_key "$key" required
+            done
+            for key in DB_URL DB_USERNAME GOLDAPI_KEY JWT_EXPIRATION GOLDAPI_URL; do
+              validate_env_key "$key" optional
+            done
+
+            # Match JwtUtil.init(): HS256 requires at least 32 UTF-8 bytes (LC_ALL=C counts bytes, not chars)
+            JWT_LEN_OK=$(LC_ALL=C awk -v k="JWT_SECRET" '
+              {
+                raw = $0
+                sub(/\r+$/, "", raw)
+                eq = index(raw, "=")
+                if (eq > 0 && substr(raw, 1, eq - 1) == k) {
+                  val = substr(raw, eq + 1)
+                }
+              }
+              END {
+                if (length(val) >= 32) print "ok"
+                else print "short"
+              }
+            ' "$ENV_FILE")
+            if [ "$JWT_LEN_OK" != "ok" ]; then
+              echo "Invalid JWT_SECRET length (must be at least 32 UTF-8 bytes for HS256)"
+              exit 1
+            fi
+
+            RZP_MODE=$(awk -v k="RAZORPAY_KEY_ID" '
+              {
+                raw = $0
+                line_has_cr = (sub(/\r+$/, "", raw) > 0)
+                eq = index(raw, "=")
+                if (eq > 0 && substr(raw, 1, eq - 1) == k) {
+                  if (line_has_cr) has_cr = 1
+                  val = substr(raw, eq + 1)
+                }
+              }
+              END {
+                if (has_cr) {
+                  print "crlf"
+                } else if (val ~ /^rzp_test_.+/) {
+                  print "test"
+                } else if (val ~ /^rzp_live_.+/) {
+                  print "live"
+                } else {
+                  print "invalid"
+                }
+              }
+            ' "$ENV_FILE")
+            case "$RZP_MODE" in
+              test|live)
+                echo "Detected Razorpay key mode: $RZP_MODE"
+                ;;
+              crlf)
+                echo "CRLF line ending detected for key: RAZORPAY_KEY_ID (convert env file to LF)"
+                exit 1
+                ;;
+              *)
+                echo "Invalid RAZORPAY_KEY_ID prefix (expected test or live mode key)"
+                exit 1
+                ;;
+            esac
+            if [ -n "${EXPECTED_RAZORPAY_MODE:-}" ]; then
+              case "$EXPECTED_RAZORPAY_MODE" in
+                test|live) ;;
+                *)
+                  echo "Invalid EXPECTED_RAZORPAY_MODE (expected test or live)"
+                  exit 1
+                  ;;
+              esac
+              if [ "$RZP_MODE" != "$EXPECTED_RAZORPAY_MODE" ]; then
+                echo "Razorpay key mode mismatch: detected $RZP_MODE, expected $EXPECTED_RAZORPAY_MODE"
+                exit 1
+              fi
+            fi
+
+            # Pull new immutable image before touching running container
+            docker pull "$IMAGE"
+
+            # Keep the cache separate from the backend so rollback can reuse it.
+            docker pull redis:7.4-alpine
+            if docker container inspect luxora-redis-cache >/dev/null 2>&1; then
+              docker start luxora-redis-cache >/dev/null
+            else
+              docker run -d --name luxora-redis-cache --restart unless-stopped \
+                --network jewellery-shared-network --memory 128m --cpus 0.25 \
+                redis:7.4-alpine redis-server --save "" --appendonly no
+            fi
+            CACHE_READY=0
+            for attempt in $(seq 1 20); do
+              if docker exec luxora-redis-cache redis-cli ping 2>/dev/null | grep -q PONG; then
+                CACHE_READY=1
+                break
+              fi
+              sleep 1
+            done
+            [ "$CACHE_READY" -eq 1 ] || { echo "Redis did not become ready"; exit 1; }
+
+            # Shared launcher for primary deploy and rollback so both run with identical flags/limits.
+            # Note: verify the pre-hardening live container boots with --read-only --tmpfs /tmp before relying on shared flags on the very first hardened deploy.
+            # Note: verify whether EC2 reverse proxy requires 8080:8080 vs 127.0.0.1:8080:8080 before applying.
+            run_backend() {
+              docker run -d \
+                --name luxora-backend \
+                --restart unless-stopped \
+                --network jewellery-shared-network \
+                --network-alias app \
+                --env-file "$ENV_FILE" \
+                  -e REDIS_HOST=luxora-redis-cache \
+                  -e REDIS_PORT=6379 \
+                  -e REDIS_CACHE_ENABLED=true \
+                --log-driver json-file \
+                --log-opt max-size=10m \
+                --log-opt max-file=3 \
+                --memory 448m \
+                --cpus 1.0 \
+                --read-only \
+                --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                --security-opt no-new-privileges:true \
+                --cap-drop ALL \
+                -e JAVA_TOOL_OPTIONS="-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError" \
+                -e SERVER_TOMCAT_THREADS_MAX=20 \
+                -e SERVER_TOMCAT_THREADS_MIN_SPARE=4 \
+                -e SERVER_TOMCAT_ACCEPT_COUNT=30 \
+                -e SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE=5 \
+                -e SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE=2 \
+                -e SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT=10000 \
+                -p 127.0.0.1:8080:8080 \
+                "$1"
+            }
+
+            # Wait briefly for Spring Boot to respond on a public read-only endpoint
+            wait_for_health() {
+              for i in $(seq 1 18); do
+                if curl -sf --connect-timeout 3 --max-time 5 http://127.0.0.1:8080/api/products >/dev/null 2>&1; then
+                  return 0
+                fi
+                sleep 5
+              done
+              return 1
+            }
+
+            # Preserve current running image for rollback (fail fast before stopping live container if tagging fails)
+            PREV_IMAGE=""
+            ROLLBACK_READY=0
+            if docker inspect luxora-backend >/dev/null 2>&1; then
+              PREV_IMAGE=$(docker inspect --format '{{.Image}}' luxora-backend)
+              docker tag "$PREV_IMAGE" luxora-backend:rollback
+              ROLLBACK_READY=1
+              docker stop luxora-backend || true
+              docker rm luxora-backend || true
+            fi
+
+            # Start updated backend using host env file (no secrets on CLI)
+            if run_backend "$IMAGE" && wait_for_health; then
+              echo "Health probe succeeded"
+              docker ps --filter name=luxora-backend --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+              exit 0
+            fi
+
+            echo "Health probe failed — attempting rollback"
+            docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' luxora-backend || true
+            echo "Inspect logs privately over SSH: docker logs --tail 40 luxora-backend"
+            docker stop luxora-backend || true
+            docker rm luxora-backend || true
+            if [ "$ROLLBACK_READY" -eq 1 ]; then
+              if run_backend luxora-backend:rollback && wait_for_health; then
+                echo "Rollback health probe succeeded"
+                docker ps --filter name=luxora-backend --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+              else
+                echo "CRITICAL: Rollback health probe failed"
+                docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' luxora-backend || true
+                echo "Inspect logs privately over SSH: docker logs --tail 40 luxora-backend"
+              fi
+            else
+              echo "No rollback image available"
+            fi
+            exit 1

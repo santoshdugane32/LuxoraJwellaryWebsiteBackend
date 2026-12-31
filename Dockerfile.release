@@ -1,0 +1,12 @@
+# Build the JAR with Maven first. Pass --build-context artifact=./target.
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+RUN addgroup -S luxora && adduser -S luxora -G luxora
+COPY --from=artifact /Jewellerydocker.jar /app/app.jar
+RUN chmod 0444 /app/app.jar
+USER luxora
+ENV JAVA_TOOL_OPTIONS="-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=55.0 -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError"
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/api/products/count >/dev/null || exit 1
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]
