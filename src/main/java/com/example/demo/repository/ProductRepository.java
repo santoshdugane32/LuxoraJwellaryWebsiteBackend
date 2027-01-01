@@ -46,4 +46,11 @@ public interface ProductRepository extends JpaRepository<Product, Long> {
 
     // Search products by partial name
     List<Product> findByNameContainingIgnoreCase(String name);
+
+    @Query("""
+            SELECT DISTINCT p.category FROM Product p
+            WHERE p.category IS NOT NULL AND TRIM(p.category) <> ''
+            ORDER BY p.category
+            """)
+    List<String> findDistinctCategories();
 }

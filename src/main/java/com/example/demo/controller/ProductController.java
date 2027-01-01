@@ -66,7 +66,7 @@ public class ProductController {
     }
 
     // PUBLIC API - GET PRODUCT BY ID
-    @GetMapping("/{id}")
+    @GetMapping("/{id:\\d+}")
     public Product getById(@PathVariable Long id) {
         return productService.getProductById(id);
     }
@@ -80,7 +80,7 @@ public class ProductController {
     }
 
     // ADMIN API - UPDATE PRODUCT
-    @PutMapping("/{id}")
+    @PutMapping("/{id:\\d+}")
     @PreAuthorize("hasRole('ADMIN')")
     public Product updateProduct(
             @PathVariable Long id,
@@ -91,7 +91,7 @@ public class ProductController {
     }
 
     // ADMIN API - DELETE PRODUCT
-    @DeleteMapping("/{id}")
+    @DeleteMapping("/{id:\\d+}")
     @PreAuthorize("hasRole('ADMIN')")
     public void deleteProduct(@PathVariable Long id) {
         productService.deleteProduct(id);
