@@ -55,6 +55,26 @@ public class CatalogController {
     @GetMapping("/count")
     public Map<String, Long> count() { return Map.of("total", products.count()); }
 
+    @GetMapping("/categories")
+    public ResponseEntity<List<String>> categories() {
+        Map<String, String> unique = new LinkedHashMap<>();
+        List<String> raw = products.findDistinctCategories();
+        if (raw != null) {
+            for (String entry : raw) {
+                if (entry == null) continue;
+                String trimmed = entry.trim();
+                if (trimmed.isEmpty()) continue;
+                unique.putIfAbsent(trimmed.toLowerCase(java.util.Locale.ROOT), trimmed);
+            }
+        }
+        List<String> sorted = unique.values().stream()
+                .sorted(String.CASE_INSENSITIVE_ORDER)
+                .toList();
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.maxAge(Duration.ofSeconds(15)).cachePublic())
+                .body(sorted);
+    }
+
     @GetMapping("/page")
     public Page<Product> productPage(@RequestParam(defaultValue = "0") int page,
                                      @RequestParam(defaultValue = "30") int size) {
