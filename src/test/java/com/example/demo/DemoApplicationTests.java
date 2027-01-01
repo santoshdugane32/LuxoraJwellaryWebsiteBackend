@@ -10,7 +10,8 @@ import org.springframework.boot.test.context.SpringBootTest;
         "spring.datasource.password=",
         "spring.jpa.hibernate.ddl-auto=create-drop",
         "goldrate.refresh.enabled=false",
-        "app.redis-cache.enabled=false"
+        "app.redis-cache.enabled=false",
+        "jwt.secret=test-only-hs256-key-for-context-load-32b!"
 })
 class DemoApplicationTests {
 
