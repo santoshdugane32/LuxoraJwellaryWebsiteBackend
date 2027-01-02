@@ -30,6 +30,8 @@ public class CatalogController {
     private final PriceService prices;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.demo.service.SharedReadCache sharedCache;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.demo.service.ProductImageService imageService;
     private record CacheKey(int page, int size, String category) {}
     private record CachedPage(CatalogPage value, long expiresAt) {}
     private final Map<CacheKey, CachedPage> cache = new LinkedHashMap<>(256, 0.75f, true);
@@ -44,13 +46,28 @@ public class CatalogController {
 
     public record CatalogItem(Long id, String name, String category, String imageUrl, List<String> galleryImages,
                               Integer stock, Integer purity, Double weightInGrams,
-                              Double makingChargePercent, Long price) {
+                              Double makingChargePercent, Long price,
+                              Long primaryImageId, String primaryImageUrl,
+                              String primaryThumbnailUrl, Integer imageCount) {
+        public CatalogItem(Long id, String name, String category, String imageUrl, List<String> galleryImages,
+                           Integer stock, Integer purity, Double weightInGrams,
+                           Double makingChargePercent, Long price) {
+            this(id, name, category, imageUrl, galleryImages, stock, purity, weightInGrams,
+                    makingChargePercent, price, null, null, null, 0);
+        }
         public CatalogItem(Long id, String name, String category, String imageUrl, Integer stock,
                            Integer purity, Double weightInGrams, Double makingChargePercent, Long price) {
-            this(id, name, category, imageUrl, List.of(), stock, purity, weightInGrams, makingChargePercent, price);
+            this(id, name, category, imageUrl, List.of(), stock, purity, weightInGrams,
+                    makingChargePercent, price, null, null, null, 0);
         }
     }
     public record CatalogPage(List<CatalogItem> items, int page, int size, long total, int totalPages) {}
+
+    public void clearCache() {
+        synchronized (cache) {
+            cache.clear();
+        }
+    }
 
     @GetMapping("/count")
     public Map<String, Long> count() { return Map.of("total", products.count()); }
@@ -150,9 +167,22 @@ public class CatalogController {
             rate = null;
         }
         final GoldRate selectedRate = rate;
-        List<CatalogItem> items = result.getContent().stream().map(p -> new CatalogItem(
-                p.getId(), p.getName(), p.getCategory(), p.getImageUrl(), p.getGalleryImages(), p.getStock(),
-                p.getPurity(), p.getWeightInGrams(), p.getMakingChargePercent(), price(p, selectedRate))).toList();
+        List<Long> pageIds = result.getContent().stream().map(Product::getId).toList();
+        Map<Long, com.example.demo.service.ProductImageService.CatalogImageSummary> imageSummaries =
+                imageService == null || pageIds.isEmpty()
+                        ? java.util.Collections.emptyMap()
+                        : imageService.getCatalogImageSummaries(pageIds);
+        List<CatalogItem> items = result.getContent().stream().map(p -> {
+            var summary = imageSummaries.get(p.getId());
+            return new CatalogItem(
+                    p.getId(), p.getName(), p.getCategory(), p.getImageUrl(), p.getGalleryImages(), p.getStock(),
+                    p.getPurity(), p.getWeightInGrams(), p.getMakingChargePercent(), price(p, selectedRate),
+                    summary != null ? summary.primaryImageId() : null,
+                    summary != null ? summary.primaryImageUrl() : null,
+                    summary != null ? summary.primaryThumbnailUrl() : null,
+                    summary != null ? summary.imageCount() : 0
+            );
+        }).toList();
         return new CatalogPage(items, page, size, result.getTotalElements(), result.getTotalPages());
     }
 

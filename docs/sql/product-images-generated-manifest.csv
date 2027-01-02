@@ -1,0 +1,12 @@
+product_id,file_path,alt_text,display_order,is_primary
+1,p1-front.jpg,22K Gold floral vine band ring front view,0,true
+2,p2-front.jpg,22K Gold box-and-wheat link chain front view,0,true
+2,p2-back.jpg,22K Gold box-and-wheat link chain clasp and reverse view,1,false
+2,p2-detail.jpg,22K Gold box-and-wheat link chain macro detail,2,false
+3,p3-front.jpg,22K Gold heritage bridal collar necklace front view,0,true
+3,p3-detail.jpg,22K Gold heritage bridal collar necklace filigree detail,1,false
+4,p4-front.jpg,22K Gold traditional jhumka earrings front view,0,true
+5,p5-front.jpg,Solitaire diamond cathedral ring front view,0,true
+6,p6-front.jpg,Silver teardrop filigree pendant front view,0,true
+7,p7-front.jpg,22K Gold geometric fluted signet ring front view,0,true
+8,p8-front.jpg,22K Gold braided rope band ring front view,0,true

@@ -49,6 +49,28 @@ public class Order {
     private String shippingCarrier;
     private String trackingNumber;
 
+    // Delivery address & contact snapshot (nullable for legacy orders)
+    @Column(length = 120)
+    private String recipientName;
+
+    @Column(length = 20)
+    private String contactNumber;
+
+    @Column(length = 200)
+    private String addressLine1;
+
+    @Column(length = 200)
+    private String addressLine2;
+
+    @Column(length = 100)
+    private String city;
+
+    @Column(length = 100)
+    private String state;
+
+    @Column(length = 12)
+    private String postalCode;
+
     // Order items
     @OneToMany(
             mappedBy = "order",

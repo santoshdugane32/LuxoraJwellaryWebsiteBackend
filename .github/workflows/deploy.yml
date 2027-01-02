@@ -307,6 +307,13 @@ jobs:
               return 1
             }
 
+            # Verify new catalog and assistant routes without restricting rollback to older images.
+            wait_for_route_health() {
+              curl -sf --connect-timeout 3 --max-time 5 'http://127.0.0.1:8080/api/products/catalog?page=0&size=1' >/dev/null 2>&1 &&
+                curl -sf --connect-timeout 3 --max-time 5 'http://127.0.0.1:8080/api/products/categories' >/dev/null 2>&1 &&
+                curl -sf --connect-timeout 3 --max-time 5 'http://127.0.0.1:8080/api/products/assistant?question=ring' >/dev/null 2>&1
+            }
+
             # Preserve current running image for rollback (fail fast before stopping live container if tagging fails)
             PREV_IMAGE=""
             ROLLBACK_READY=0
@@ -319,7 +326,7 @@ jobs:
             fi
 
             # Start updated backend using host env file (no secrets on CLI)
-            if run_backend "$IMAGE" && wait_for_health; then
+            if run_backend "$IMAGE" && wait_for_health && wait_for_route_health; then
               echo "Health probe succeeded"
               docker ps --filter name=luxora-backend --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
               exit 0

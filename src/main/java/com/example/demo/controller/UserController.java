@@ -60,13 +60,11 @@ public class UserController {
                 || request.getEmail() == null
                 || request.getEmail().isBlank()
                 || request.getPassword() == null
-                || request.getPassword().isEmpty()
-                || request.getRole() == null
-                || request.getRole().isBlank()) {
+                || request.getPassword().isEmpty()) {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Email, password and role are required"
+                    "Email and password are required"
             );
         }
 
@@ -74,28 +72,14 @@ public class UserController {
                 .trim()
                 .toLowerCase(Locale.ROOT);
 
-        String selectedRole = request.getRole()
-                .trim()
-                .toUpperCase(Locale.ROOT);
-
-        // 2. Accept only supported roles
-        if (!selectedRole.equals("USER")
-                && !selectedRole.equals("ADMIN")) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid role selected"
-            );
-        }
-
-        // 3. Find account by email
+        // 2. Find account by email
         User user = userRepository.findByEmail(email)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.UNAUTHORIZED,
                         "Invalid email or password"
                 ));
 
-        // 4. Verify password
+        // 3. Verify password
         if (!passwordEncoder.matches(
                 request.getPassword(),
                 user.getPassword())) {
@@ -103,10 +87,10 @@ public class UserController {
             throw new ResponseStatusException(
                     HttpStatus.UNAUTHORIZED,
                     "Invalid email or password"
-            );
+                );
         }
 
-        // 5. Verify selected role against the database role (normalize optional ROLE_ prefix).
+        // 4. Determine role strictly from the database (ignore any client-supplied role)
         String actualRole = user.getRole();
         String normalizedActualRole = actualRole == null
                 ? ""
@@ -115,19 +99,19 @@ public class UserController {
             normalizedActualRole = normalizedActualRole.substring(5);
         }
 
-        if (normalizedActualRole.isEmpty()
-                || !selectedRole.equalsIgnoreCase(normalizedActualRole)) {
+        if (!normalizedActualRole.equals("USER")
+                && !normalizedActualRole.equals("ADMIN")) {
 
             throw new ResponseStatusException(
                     HttpStatus.FORBIDDEN,
-                    "Selected role does not match this account"
+                    "Account role is not configured"
             );
         }
 
-        // 6. Generate JWT only after all checks pass
+        // 5. Generate JWT only after all checks pass
         String token = jwtUtil.generateToken(user.getEmail());
 
-        // 7. Return the actual database role
+        // 6. Return the actual database role
         LoginResponse response = new LoginResponse(
                 user.getId(),
                 user.getName(),
