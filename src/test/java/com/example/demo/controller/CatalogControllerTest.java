@@ -36,7 +36,8 @@ class CatalogControllerTest {
     @Test
     void categoriesTrimFilterBlanksAndDeduplicateCaseInsensitively() {
         ProductRepository products = mock(ProductRepository.class);
-        when(products.findDistinctCategories()).thenReturn(java.util.Arrays.asList(" Ring ", "", null, "ring", "Bangle", "  Gold "));
+        when(products.findDistinctCategories())
+                .thenReturn(java.util.Arrays.asList(" Ring ", "", null, "ring", "Bangle", "  Gold "));
         var catalog = new CatalogController(products, mock(GoldRateService.class), new PriceService());
         assertEquals(List.of("Bangle", "Gold", "Ring"), catalog.categories().getBody());
     }
