@@ -48,6 +48,12 @@ class InventoryPersistenceTest {
         item.setProductId(productId);
         item.setQuantity(2);
         Order request = new Order();
+        request.setRecipientName("Aarav Sharma");
+        request.setContactNumber("9876543210");
+        request.setAddressLine1("Flat 4B, Heritage Residency");
+        request.setCity("Pune");
+        request.setState("Maharashtra");
+        request.setPostalCode("411001");
         request.setItems(List.of(item));
         Order saved = checkout.placeOrder(request,
                 new UsernamePasswordAuthenticationToken("buyer@example.com", null, List.of()));

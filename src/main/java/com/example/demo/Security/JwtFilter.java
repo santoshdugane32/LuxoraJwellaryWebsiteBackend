@@ -38,6 +38,8 @@ public class JwtFilter extends OncePerRequestFilter {
             new AntPathRequestMatcher("/error"),
             new AntPathRequestMatcher("/api/users/login", HttpMethod.POST.name()),
             new AntPathRequestMatcher("/api/users/register", HttpMethod.POST.name()),
+            new AntPathRequestMatcher("/api/users/forgot-password", HttpMethod.POST.name()),
+            new AntPathRequestMatcher("/api/users/reset-password", HttpMethod.POST.name()),
             new AntPathRequestMatcher("/api/product-price/**", HttpMethod.GET.name()),
             new AntPathRequestMatcher("/api/gold-rate", HttpMethod.GET.name()),
             new AntPathRequestMatcher("/api/products", HttpMethod.GET.name()),

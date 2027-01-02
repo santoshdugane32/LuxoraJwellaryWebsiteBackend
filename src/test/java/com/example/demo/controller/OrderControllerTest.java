@@ -35,6 +35,17 @@ class OrderControllerTest {
         return new UsernamePasswordAuthenticationToken(email, null, List.of());
     }
 
+    private Order applyValidDelivery(Order order) {
+        order.setRecipientName("Aarav Sharma");
+        order.setContactNumber("9876543210");
+        order.setAddressLine1("Flat 4B, Heritage Residency");
+        order.setAddressLine2("Near City Mall");
+        order.setCity("Pune");
+        order.setState("Maharashtra");
+        order.setPostalCode("411001");
+        return order;
+    }
+
     @Test
     void placeOrderRejectsDuplicateLineItemsExceedingStock() {
         OrderRepository orderRepo = mock(OrderRepository.class);
@@ -61,7 +72,7 @@ class OrderControllerTest {
         item2.setProductId(10L);
         item2.setQuantity(1);
 
-        Order request = new Order();
+        Order request = applyValidDelivery(new Order());
         request.setItems(List.of(item1, item2));
 
         ResponseStatusException ex = assertThrows(ResponseStatusException.class,
@@ -95,7 +106,10 @@ class OrderControllerTest {
         item.setQuantity(2);
         item.setPrice(1.0); // spoofed
 
-        Order request = new Order();
+        Order request = applyValidDelivery(new Order());
+        request.setRecipientName("  Aarav Sharma  ");
+        request.setContactNumber("+91 98765-43210");
+        request.setAddressLine2("   ");
         request.setId(999L);
         request.setUserEmail("spoof@example.com");
         request.setTotalAmount(1.0);
@@ -122,6 +136,13 @@ class OrderControllerTest {
         assertEquals(203940.0, saved.getTotalAmount());
         assertEquals(1, saved.getItems().size());
         assertEquals(101970.0, saved.getItems().get(0).getPrice());
+        assertEquals("Aarav Sharma", saved.getRecipientName());
+        assertEquals("+919876543210", saved.getContactNumber());
+        assertEquals("Flat 4B, Heritage Residency", saved.getAddressLine1());
+        assertNull(saved.getAddressLine2());
+        assertEquals("Pune", saved.getCity());
+        assertEquals("Maharashtra", saved.getState());
+        assertEquals("411001", saved.getPostalCode());
     }
 
     @Test
@@ -147,7 +168,7 @@ class OrderControllerTest {
         OrderItem item = new OrderItem();
         item.setProductId(10L);
         item.setQuantity(1);
-        Order request = new Order();
+        Order request = applyValidDelivery(new Order());
         request.setItems(List.of(item));
 
         ResponseStatusException ex = assertThrows(ResponseStatusException.class,
@@ -172,5 +193,41 @@ class OrderControllerTest {
 
         controller.getUserOrders(auth("  Buyer@Example.COM "), 0, 5, null, null);
         verify(orderRepo).findByUserEmail(org.mockito.ArgumentMatchers.eq("buyer@example.com"), any());
+    }
+
+    @Test
+    void placeOrderRejectsMissingOrInvalidDeliveryDetails() {
+        OrderRepository orderRepo = mock(OrderRepository.class);
+        ProductRepository productRepo = mock(ProductRepository.class);
+        OrderService orderService = mock(OrderService.class);
+        GoldRateService goldRateService = mock(GoldRateService.class);
+        PriceService priceService = new PriceService();
+
+        OrderController controller = new OrderController(
+                orderRepo, productRepo, orderService, goldRateService, priceService, mock(com.example.demo.service.InventoryService.class));
+
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(1);
+
+        Order missing = new Order();
+        missing.setItems(List.of(item));
+        ResponseStatusException missingEx = assertThrows(ResponseStatusException.class,
+                () -> controller.placeOrder(missing, auth("buyer@example.com")));
+        assertEquals(HttpStatus.BAD_REQUEST, missingEx.getStatusCode());
+
+        Order badPhone = applyValidDelivery(new Order());
+        badPhone.setContactNumber("12345");
+        badPhone.setItems(List.of(item));
+        ResponseStatusException phoneEx = assertThrows(ResponseStatusException.class,
+                () -> controller.placeOrder(badPhone, auth("buyer@example.com")));
+        assertEquals(HttpStatus.BAD_REQUEST, phoneEx.getStatusCode());
+
+        Order badPin = applyValidDelivery(new Order());
+        badPin.setPostalCode("001234");
+        badPin.setItems(List.of(item));
+        ResponseStatusException pinEx = assertThrows(ResponseStatusException.class,
+                () -> controller.placeOrder(badPin, auth("buyer@example.com")));
+        assertEquals(HttpStatus.BAD_REQUEST, pinEx.getStatusCode());
     }
 }

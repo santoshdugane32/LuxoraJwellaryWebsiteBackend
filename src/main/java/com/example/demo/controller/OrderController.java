@@ -28,10 +28,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api/orders")
 public class OrderController {
+
+    private static final Pattern INDIAN_MOBILE_PATTERN = Pattern.compile("^[6-9][0-9]{9}$");
+    private static final Pattern INDIAN_PIN_PATTERN = Pattern.compile("^[1-9][0-9]{5}$");
 
     private final OrderRepository repository;
     private final ProductRepository productRepository;
@@ -72,6 +76,80 @@ public class OrderController {
         return auth.getName().trim().toLowerCase(Locale.ROOT);
     }
 
+    private String requireText(String raw, String fieldLabel, int minLength, int maxLength) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.length() < minLength || trimmed.length() > maxLength) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    fieldLabel + " must be between " + minLength + " and " + maxLength + " characters"
+            );
+        }
+        return trimmed;
+    }
+
+    private String normalizeAndValidatePhone(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "A valid contact number is required"
+            );
+        }
+        String compact = raw.trim().replaceAll("[\\s\\-()]", "");
+        String normalized;
+        if (compact.startsWith("+91") && compact.length() == 13) {
+            String local = compact.substring(3);
+            if (!INDIAN_MOBILE_PATTERN.matcher(local).matches()) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Enter a valid 10-digit Indian mobile number"
+                );
+            }
+            normalized = "+91" + local;
+        } else if (compact.startsWith("91") && compact.length() == 12) {
+            String local = compact.substring(2);
+            if (!INDIAN_MOBILE_PATTERN.matcher(local).matches()) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Enter a valid 10-digit Indian mobile number"
+                );
+            }
+            normalized = "+91" + local;
+        } else if (INDIAN_MOBILE_PATTERN.matcher(compact).matches()) {
+            normalized = compact;
+        } else {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Enter a valid 10-digit Indian mobile number"
+            );
+        }
+        return normalized;
+    }
+
+    private String validatePostalCode(String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!INDIAN_PIN_PATTERN.matcher(trimmed).matches()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Enter a valid 6-digit PIN code"
+            );
+        }
+        return trimmed;
+    }
+
+    private String optionalText(String raw, String fieldLabel, int maxLength) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > maxLength) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    fieldLabel + " must be at most " + maxLength + " characters"
+            );
+        }
+        return trimmed;
+    }
+
     // USER - PLACE ORDER
     @PostMapping
     @Transactional
@@ -90,6 +168,14 @@ public class OrderController {
                     "Order must contain at least one item"
             );
         }
+
+        String recipientName = requireText(order.getRecipientName(), "Recipient name", 2, 120);
+        String contactNumber = normalizeAndValidatePhone(order.getContactNumber());
+        String addressLine1 = requireText(order.getAddressLine1(), "Address line 1", 5, 200);
+        String addressLine2 = optionalText(order.getAddressLine2(), "Address line 2", 200);
+        String city = requireText(order.getCity(), "City", 2, 100);
+        String state = requireText(order.getState(), "State", 2, 100);
+        String postalCode = validatePostalCode(order.getPostalCode());
 
         GoldRate rate = goldRateService.getPricingRate();
 
@@ -144,6 +230,13 @@ public class OrderController {
         cleanOrder.setUserEmail(userEmail);
         cleanOrder.setStatus(OrderStatus.PENDING);
         cleanOrder.setOrderDate(LocalDateTime.now());
+        cleanOrder.setRecipientName(recipientName);
+        cleanOrder.setContactNumber(contactNumber);
+        cleanOrder.setAddressLine1(addressLine1);
+        cleanOrder.setAddressLine2(addressLine2);
+        cleanOrder.setCity(city);
+        cleanOrder.setState(state);
+        cleanOrder.setPostalCode(postalCode);
 
         long totalAmount = 0L;
         List<OrderItem> validatedItems = new ArrayList<>();
